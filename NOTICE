@@ -1,0 +1,10 @@
+Receipts Engine (@receipts/engine)
+Copyright 2026 Receipts Project Contributors
+
+This product includes software developed by the Receipts Project.
+Licensed under the Apache License, Version 2.0 (the "License").
+
+External Tooling Note:
+Media probing and linear-1x-v1 normalization invoke `ffprobe` and `ffmpeg`
+as external user-installed subprocesses. Neither FFmpeg binaries nor font
+assets are bundled inside this package.
