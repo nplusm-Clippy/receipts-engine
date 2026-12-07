@@ -176,6 +176,29 @@ describe("evidence registry, citation verifier & untrusted boundary", () => {
     );
     expect(uncited).toEqual({ status: "abstain", reason: "UNCITED_QUOTE" });
 
+    for (const answer of ["", "   ", "The speaker promised transparency."]) {
+      expect(checkCitations(answer, registry)).toEqual({ status: "abstain", reason: "NO_CITATIONS" });
+      expect(checkCitations(answer, new EvidenceRegistry())).toEqual({ status: "abstain", reason: "NO_CITATIONS" });
+    }
+    expect(checkCitations('They said "publish every invoice online".', new EvidenceRegistry()))
+      .toEqual({ status: "abstain", reason: "NO_CITATIONS" });
+    for (const answer of [
+      'The source is available [E1]. They said "publish every invoice online".',
+      'They said "publish every invoice online". The source is available [E1].',
+      'The source is available [E1].\n\n"publish every invoice online"',
+      'The source is available [E1]; they said "publish every invoice online".',
+    ]) {
+      expect(checkCitations(answer, registry)).toEqual({ status: "abstain", reason: "UNCITED_QUOTE" });
+    }
+    expect(checkCitations('[E1] The speaker said "publish every invoice online".', registry).status).toBe("ok");
+    // Short quote (<12 chars) on the same line as a real quote must never cross-pair across intervening prose.
+    expect(
+      checkCitations(
+        'The speaker called them "invoices" and promised to "publish every invoice online within thirty days" [E1].',
+        registry,
+      ).status,
+    ).toBe("ok");
+
     expect(
       verifyQuotedExcerpt(e1.text, "Publish every invoice online, within thirty days!").matches,
     ).toBe(true);
@@ -232,6 +255,16 @@ describe("media window partitioning, seam dedup, text spans, storage & SSRF", ()
     ]);
 
     expect(merged.map((s) => s.text)).toEqual(["Before seam", "Owned by window 1"]);
+
+    // Single-window call with explicit isLastWindow=false must NOT absorb midpoint === coreEndMs.
+    const singleWindow0 = mergeWindowedSpeechSegments([
+      {
+        window: windows[0]!,
+        isLastWindow: false,
+        segments: [{ ordinal: 0, startMs: seam - 1000, endMs: seam + 1000, text: "Exactly on seam" }],
+      },
+    ]);
+    expect(singleWindow0).toHaveLength(0);
     expect(merged.map((s) => s.ordinal)).toEqual([0, 1]);
   });
 

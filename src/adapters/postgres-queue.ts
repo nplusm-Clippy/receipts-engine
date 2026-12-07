@@ -13,6 +13,7 @@ export interface PgListenerClient extends PgQueryable {
   end(): Promise<void>;
   on(event: "notification", listener: (msg: { readonly channel: string; readonly payload?: string }) => void): void;
   on(event: "error", listener: (err: Error) => void): void;
+  on(event: "end", listener: () => void): void;
 }
 
 const WORK_CLASS_TO_ENUM: Record<WorkClass, string> = {
@@ -76,7 +77,7 @@ export class PostgresSkipLockedQueue implements JobQueuePort {
            "status", "availableAt", "maxAttempts", "payloadJson", "updatedAt"
          )
          VALUES ($1::uuid, $2::"WorkClass", $3, $4, $5::uuid, $6, 'QUEUED'::"WorkStatus", $7, $8, $9::jsonb, NOW())
-         ON CONFLICT ("deduplicationKey") DO UPDATE
+         ON CONFLICT ("deduplicationKey") WHERE "status" IN ('QUEUED'::"WorkStatus", 'LEASED'::"WorkStatus") DO UPDATE
            SET "updatedAt" = "WorkItem"."updatedAt"
          RETURNING "id"`,
         [
@@ -138,16 +139,21 @@ export class PostgresSkipLockedQueue implements JobQueuePort {
                AND "resourceKey" IS NOT NULL
              GROUP BY "resourceKey"
            ),
-           candidates AS (
-             SELECT w."id"
+           ranked AS (
+             SELECT w."id", ROW_NUMBER() OVER (PARTITION BY w."resourceKey" ORDER BY w."availableAt" ASC, w."createdAt" ASC) AS rn
              FROM "WorkItem" w
-             LEFT JOIN active_by_resource a ON a."resourceKey" = w."resourceKey"
              WHERE w."workClass" = $1::"WorkClass"
                AND (
                  (w."status" = 'QUEUED'::"WorkStatus" AND w."availableAt" <= NOW())
                  OR (w."status" = 'LEASED'::"WorkStatus" AND w."leaseUntil" <= NOW())
                )
-               AND (w."resourceKey" IS NULL OR COALESCE(a.active_count, 0) < $5)
+           ),
+           candidates AS (
+             SELECT w."id"
+             FROM "WorkItem" w
+             JOIN ranked ON ranked."id" = w."id"
+             LEFT JOIN active_by_resource a ON a."resourceKey" = w."resourceKey"
+             WHERE w."resourceKey" IS NULL OR (COALESCE(a.active_count, 0) + ranked.rn <= $5)
              ORDER BY w."availableAt" ASC, w."createdAt" ASC
              LIMIT $2
              FOR UPDATE OF w SKIP LOCKED
@@ -277,6 +283,7 @@ export class PostgresSkipLockedQueue implements JobQueuePort {
     lease: Pick<WorkLease, "id" | "fence">,
     errorCode: string,
     retryAfterMs?: number,
+    opts?: { readonly permanent?: boolean },
   ): Promise<boolean> {
     const res = await this.#pool.query(
       `UPDATE "WorkItem"
@@ -294,7 +301,7 @@ export class PostgresSkipLockedQueue implements JobQueuePort {
            "lastErrorCode" = $3,
            "updatedAt" = NOW()
        WHERE "id" = $1::uuid AND "fence" = $2 AND "status" = 'LEASED'::"WorkStatus"`,
-      [lease.id, lease.fence, errorCode.slice(0, 120), retryAfterMs ?? null],
+      [lease.id, lease.fence, errorCode.slice(0, 120), opts?.permanent ? null : retryAfterMs ?? null],
     );
     return (res.rowCount ?? 0) > 0;
   }
@@ -307,16 +314,59 @@ export class PostgresSkipLockedQueue implements JobQueuePort {
       return async () => {};
     }
     const interested = new Set(workClasses);
-    const client = this.#createListener();
-    await client.connect();
-    await client.query("LISTEN receipts_work");
-    client.on("notification", (msg) => {
-      if (msg.channel !== "receipts_work" || !msg.payload) return;
-      const wc = ENUM_TO_WORK_CLASS[msg.payload] ?? (msg.payload as WorkClass);
-      if (interested.has(wc)) onWake(wc);
-    });
+    let stopped = false;
+    let client: PgListenerClient | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let backoffMs = 1000;
+    let connecting: Promise<void> | undefined;
+
+    const scheduleReconnect = () => {
+      if (stopped || timer) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        connecting = connect();
+      }, backoffMs);
+      timer.unref?.();
+      backoffMs = Math.min(30_000, backoffMs * 2);
+    };
+    const connect = async () => {
+      if (stopped) return;
+      let next: PgListenerClient | undefined;
+      try {
+        next = this.#createListener!();
+        client = next;
+        const disconnected = () => {
+          if (client !== next) return;
+          client = undefined;
+          void next!.end().catch(() => {});
+          scheduleReconnect();
+        };
+        next.on("error", disconnected);
+        next.on("end", disconnected);
+        next.on("notification", (msg) => {
+          if (stopped || client !== next || msg.channel !== "receipts_work" || !msg.payload) return;
+          const wc = ENUM_TO_WORK_CLASS[msg.payload] ?? (msg.payload as WorkClass);
+          if (interested.has(wc)) onWake(wc);
+        });
+        await next.connect();
+        if (stopped || client !== next) return;
+        await next.query("LISTEN receipts_work");
+        if (client === next) backoffMs = 1000;
+      } catch {
+        if (client === next) client = undefined;
+        await next?.end().catch(() => {});
+        scheduleReconnect();
+      }
+    };
+    connecting = connect();
+    await connecting;
     return async () => {
-      await client.end();
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      const current = client;
+      client = undefined;
+      await current?.end().catch(() => {});
+      await connecting;
     };
   }
 }

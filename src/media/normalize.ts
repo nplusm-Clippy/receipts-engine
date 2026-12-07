@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { sha256File } from "../provenance/canonical-json.js";
 import { probeMediaFile, type MediaProbeResult } from "./probe.js";
@@ -58,6 +59,8 @@ export async function normalizeMediaLinear1x(
       "veryfast",
       "-crf",
       "23",
+      "-vf",
+      "scale=if(lt(min(iw\\,ih)\\,360)\\,ceil(iw*360/min(iw\\,ih)/2)*2\\,trunc(iw/2)*2):if(lt(min(iw\\,ih)\\,360)\\,ceil(ih*360/min(iw\\,ih)/2)*2\\,trunc(ih/2)*2)",
       "-pix_fmt",
       "yuv420p",
       "-fps_mode",
@@ -109,4 +112,39 @@ export async function normalizeMediaLinear1x(
     sizeBytes,
     probe,
   };
+}
+
+export interface ExtractAudioWindowOptions {
+  readonly inputPath: string;
+  readonly outputPath: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly ffmpegBin?: string;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export async function extractAudioWindowForStt(
+  opts: ExtractAudioWindowOptions,
+): Promise<{ readonly outputPath: string; readonly mimeType: "audio/mp4"; readonly sizeBytes: number }> {
+  if (!Number.isFinite(opts.startMs) || opts.startMs < 0 ||
+      !Number.isFinite(opts.endMs) || opts.endMs <= opts.startMs) {
+    throw new RangeError("Audio window must have finite startMs >= 0 and endMs > startMs.");
+  }
+  const ffmpeg = opts.ffmpegBin ?? process.env.RECEIPTS_FFMPEG_BIN ?? "ffmpeg";
+  await execFileAsync(ffmpeg, [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-ss", String(opts.startMs / 1000),
+    "-t", String((opts.endMs - opts.startMs) / 1000),
+    "-i", opts.inputPath,
+    "-map_metadata", "-1", "-vn", "-map", "0:a:0",
+    "-c:a", "aac", "-b:a", "32k", "-ar", "16000", "-ac", "1",
+    "-movflags", "+faststart", "-f", "mp4", opts.outputPath,
+  ], {
+    timeout: opts.timeoutMs ?? 600_000,
+    maxBuffer: 4 * 1024 * 1024,
+    signal: opts.signal,
+  });
+  const st = await stat(opts.outputPath);
+  return { outputPath: opts.outputPath, mimeType: "audio/mp4", sizeBytes: st.size };
 }

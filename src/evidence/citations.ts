@@ -15,11 +15,13 @@ export type CitationCheck =
   | Readonly<{ status: "ok"; citations: readonly RegisteredEvidence[] }>
   | Readonly<{
       status: "abstain";
-      reason: "UNKNOWN_CITATION" | "QUOTE_NOT_IN_EVIDENCE" | "UNCITED_QUOTE";
+      reason: "UNKNOWN_CITATION" | "QUOTE_NOT_IN_EVIDENCE" | "UNCITED_QUOTE" | "NO_CITATIONS";
     }>;
 
 export const CITATION_MARKER = /\[(E\d{1,3}(?:\s*,\s*E\d{1,3})*)\]/g;
-const QUOTE_PATTERN = /[“"]([^”"\n]{12,600})[”"]/g;
+// Match ALL paired quotation spans first so a short quote (<12 chars) never cross-pairs
+// its closing quote with the next quote's opening quote across intervening prose.
+const ALL_QUOTES_PATTERN = /[“"]([^”"\n]*)[”"]/g;
 
 export function normaliseForQuote(text: string): string {
   return text
@@ -32,6 +34,8 @@ export function normaliseForQuote(text: string): string {
 }
 
 export function checkCitations(answer: string, registry: EvidenceRegistry): CitationCheck {
+  answer = answer.trim();
+  if (!answer) return { status: "abstain", reason: "NO_CITATIONS" };
   const cited = new Map<string, RegisteredEvidence>();
   for (const match of answer.matchAll(CITATION_MARKER)) {
     const group = match[1];
@@ -44,9 +48,9 @@ export function checkCitations(answer: string, registry: EvidenceRegistry): Cita
   }
 
   const names = registry.namesReturned().map(normaliseForQuote).filter(Boolean);
-  const quotes = [...answer.matchAll(QUOTE_PATTERN)].filter((quote) => {
+  const quotes = [...answer.matchAll(ALL_QUOTES_PATTERN)].filter((quote) => {
     const raw = quote[1];
-    if (!raw) return false;
+    if (!raw || raw.length < 12 || raw.length > 600) return false;
     const needle = normaliseForQuote(raw);
     const matchesReturnedName =
       needle.length > 0 &&
@@ -54,26 +58,28 @@ export function checkCitations(answer: string, registry: EvidenceRegistry): Cita
     return !matchesReturnedName;
   });
 
-  if (quotes.length > 0 && cited.size === 0) {
-    return { status: "abstain", reason: "UNCITED_QUOTE" };
+  if (cited.size === 0) {
+    return { status: "abstain", reason: quotes.length > 0 && registry.size > 0 ? "UNCITED_QUOTE" : "NO_CITATIONS" };
   }
 
   const allCitedList = [...cited.values()];
   for (const quote of quotes) {
     const needle = normaliseForQuote(quote[1] ?? "");
     if (!needle) continue;
-    const after =
-      answer
-        .slice((quote.index ?? 0) + quote[0].length)
-        .split(/(?<=[.!?])\s/)[0] ?? "";
-    const nearby = [...after.matchAll(CITATION_MARKER)].flatMap((match) =>
+    const start = quote.index ?? 0;
+    const end = start + quote[0].length;
+    // Ignore punctuation inside this quote; only inspect its surrounding sentence/clause.
+    const before = answer.slice(0, start).split(/[.!?;\n]+/).at(-1) ?? "";
+    const after = answer.slice(end).split(/[.!?;\n]+/)[0] ?? "";
+    const adjacent = `${before} ${after}`;
+    const nearby = [...adjacent.matchAll(CITATION_MARKER)].flatMap((match) =>
       (match[1] ?? "")
         .split(",")
         .map((part) => cited.get(part.trim()))
         .filter((item): item is RegisteredEvidence => item !== undefined),
     );
-    const pool = nearby.length > 0 ? nearby : allCitedList;
-    const matched = pool.some((item) => normaliseForQuote(item.text).includes(needle));
+    if (nearby.length === 0) return { status: "abstain", reason: "UNCITED_QUOTE" };
+    const matched = nearby.some((item) => normaliseForQuote(item.text).includes(needle));
     if (!matched) {
       return { status: "abstain", reason: "QUOTE_NOT_IN_EVIDENCE" };
     }

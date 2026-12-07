@@ -69,6 +69,8 @@ export interface WindowSpeechOutput {
   readonly window: MediaWindowRef;
   /** True when segment timestamps are relative to window.requestStartMs instead of global 0. */
   readonly windowRelativeTimestamps?: boolean;
+  /** Explicit last-window flag for single-window calls so seam boundaries are not misclassified. */
+  readonly isLastWindow?: boolean;
   readonly segments: readonly CanonicalSpeechSegment[];
 }
 
@@ -86,7 +88,7 @@ export function mergeWindowedSpeechSegments(
 
   for (const item of ordered) {
     const offset = item.windowRelativeTimestamps ? item.window.requestStartMs : 0;
-    const isLast = item.window.ordinal === lastOrdinal;
+    const isLast = item.isLastWindow ?? item.window.ordinal === lastOrdinal;
 
     for (const seg of item.segments) {
       const text = seg.text.trim();

@@ -46,6 +46,8 @@ export interface MediaExtractionBundle {
   readonly configSha256Hex: string;
   readonly rawArtifactSha256Hex: string;
   readonly rawArtifactJson?: unknown;
+  /** True when speech/ocr/scene timestamps in this bundle are relative to window.requestStartMs. */
+  readonly windowRelativeTimestamps?: boolean;
   readonly speech?: readonly CanonicalSpeechSegment[];
   readonly ocr?: readonly CanonicalOcrObservation[];
   readonly scenes?: readonly CanonicalSceneObservation[];
@@ -78,6 +80,8 @@ export interface MediaAssetRef {
 
 export interface MediaExtractionRequest {
   readonly idempotencyKey: string;
+  readonly workspaceId?: string;
+  readonly sourceId?: string;
   readonly mediaRef: MediaAssetRef;
   readonly window: MediaWindowRef;
   readonly requestedModalities: readonly ExtractionModality[];

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -9,6 +9,12 @@ import type {
   StorageBucketRole,
   StorageCapabilities,
 } from "../ports/storage.js";
+
+const VALID_BUCKETS = new Set<StorageBucketRole>(["quarantine", "artifacts", "exports", "restricted-payloads", "public-clips", "audit-journal"]);
+
+function assertValidBucket(bucket: StorageBucketRole): void {
+  if (!VALID_BUCKETS.has(bucket)) throw new Error("Invalid storage bucket.");
+}
 
 interface FsSidecarMeta {
   contentType: string;
@@ -42,17 +48,41 @@ export class FsStorageAdapter implements ObjectStoragePort {
 
   readonly #baseDir: string;
   readonly #publicBaseUrl: string;
+  readonly #signingSecret?: string;
 
-  constructor(opts: { readonly baseDir: string; readonly publicBaseUrl?: string }) {
+  get hasSigningSecret(): boolean { return Boolean(this.#signingSecret); }
+
+  verifySignedParams(method: string, bucket: StorageBucketRole, keyOrUploadId: string, partNumber: number | undefined, exp: string | null, sig: string | null): boolean {
+    if (!this.#signingSecret || !exp || !sig || !/^\d+$/.test(exp) || Number(exp) <= Math.floor(Date.now() / 1000)) return false;
+    const expected = this.#signature(method, bucket, keyOrUploadId, partNumber, exp);
+    const actual = Buffer.from(sig, "hex");
+    const expectedBytes = Buffer.from(expected, "hex");
+    return /^[a-f0-9]{64}$/.test(sig) && actual.length === expectedBytes.length && timingSafeEqual(actual, expectedBytes);
+  }
+
+  #signature(method: string, bucket: StorageBucketRole, keyOrUploadId: string, partNumber: number | undefined, exp: string): string {
+    return createHmac("sha256", this.#signingSecret!).update(`${method}:${bucket}:${keyOrUploadId}:${partNumber ?? ""}:${exp}`).digest("hex");
+  }
+
+  #signParams(params: URLSearchParams, method: string, bucket: StorageBucketRole, keyOrUploadId: string, partNumber: number | undefined, expiresAt: Date): void {
+    if (!this.#signingSecret) return;
+    const exp = String(Math.floor(expiresAt.getTime() / 1000));
+    params.set("exp", exp);
+    params.set("sig", this.#signature(method, bucket, keyOrUploadId, partNumber, exp));
+  }
+
+  constructor(opts: { readonly baseDir: string; readonly publicBaseUrl?: string; readonly signingSecret?: string }) {
     this.#baseDir = path.resolve(opts.baseDir);
+    this.#signingSecret = opts.signingSecret;
     this.#publicBaseUrl = (opts.publicBaseUrl ?? "http://127.0.0.1:3200/api/v1/local-storage").replace(/\/+$/, "");
   }
 
   #objectPath(bucket: StorageBucketRole, key: string): string {
+    assertValidBucket(bucket);
     const safe = assertSafeKey(key);
     const full = path.resolve(this.#baseDir, bucket, safe);
     const bucketRoot = path.resolve(this.#baseDir, bucket);
-    if (!full.startsWith(bucketRoot + path.sep) && full !== bucketRoot) {
+    if (!bucketRoot.startsWith(this.#baseDir + path.sep) || !full.startsWith(bucketRoot + path.sep)) {
       throw new Error("Path traversal blocked.");
     }
     return full;
@@ -63,8 +93,14 @@ export class FsStorageAdapter implements ObjectStoragePort {
   }
 
   #multipartDir(bucket: StorageBucketRole, uploadId: string): string {
+    assertValidBucket(bucket);
     const safeId = uploadId.replace(/[^a-zA-Z0-9_-]/g, "");
-    return path.resolve(this.#baseDir, ".multipart", bucket, safeId);
+    const bucketRoot = path.resolve(this.#baseDir, ".multipart", bucket);
+    const full = path.resolve(bucketRoot, safeId);
+    if (!safeId || safeId !== uploadId || !bucketRoot.startsWith(this.#baseDir + path.sep) || !full.startsWith(bucketRoot + path.sep)) {
+      throw new Error("Path traversal blocked.");
+    }
+    return full;
   }
 
   async head(bucket: StorageBucketRole, key: string): Promise<ObjectHead | null> {
@@ -187,6 +223,7 @@ export class FsStorageAdapter implements ObjectStoragePort {
     prefix: string,
     opts?: { readonly limit?: number },
   ): Promise<{ readonly keys: readonly ObjectHead[]; readonly nextCursor?: string }> {
+    assertValidBucket(bucket);
     const bucketRoot = path.resolve(this.#baseDir, bucket);
     const results: ObjectHead[] = [];
     const limit = opts?.limit ?? 1000;
@@ -224,6 +261,7 @@ export class FsStorageAdapter implements ObjectStoragePort {
     key: string,
     opts: { readonly contentType: string; readonly metadata?: Readonly<Record<string, string>> },
   ): Promise<{ readonly uploadId: string }> {
+    this.#objectPath(bucket, key);
     const uploadId = randomUUID();
     const dir = this.#multipartDir(bucket, uploadId);
     await mkdir(dir, { recursive: true });
@@ -258,6 +296,8 @@ export class FsStorageAdapter implements ObjectStoragePort {
     readonly headers: Readonly<Record<string, string>>;
     readonly expiresAt: Date;
   }> {
+    this.#objectPath(bucket, key);
+    this.#multipartDir(bucket, uploadId);
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
     const params = new URLSearchParams({
       bucket,
@@ -265,6 +305,7 @@ export class FsStorageAdapter implements ObjectStoragePort {
       uploadId,
       partNumber: String(partNumber),
     });
+    this.#signParams(params, "PUT", bucket, uploadId, partNumber, expiresAt);
     return {
       url: `${this.#publicBaseUrl}/multipart?${params.toString()}`,
       headers: {},
@@ -335,8 +376,10 @@ export class FsStorageAdapter implements ObjectStoragePort {
     key: string,
     opts: { readonly expiresInSec: number },
   ): Promise<{ readonly url: string; readonly expiresAt: Date }> {
+    this.#objectPath(bucket, key);
     const expiresAt = new Date(Date.now() + opts.expiresInSec * 1000);
     const params = new URLSearchParams({ bucket, key: assertSafeKey(key) });
+    this.#signParams(params, "GET", bucket, assertSafeKey(key), undefined, expiresAt);
     return {
       url: `${this.#publicBaseUrl}/object?${params.toString()}`,
       expiresAt,

@@ -1,6 +1,6 @@
 {
   "name": "@receipts/engine",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Open-source verifiable media/document acquisition, normalization, canonical evidence graph, citation verification, and swappable provider-port engine for Receipts.",
   "license": "Apache-2.0",
   "type": "module",
@@ -12,15 +12,18 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./ports": {
       "types": "./dist/ports/index.d.ts",
-      "import": "./dist/ports/index.js"
+      "import": "./dist/ports/index.js",
+      "default": "./dist/ports/index.js"
     },
     "./adapters": {
       "types": "./dist/adapters/index.d.ts",
-      "import": "./dist/adapters/index.js"
+      "import": "./dist/adapters/index.js",
+      "default": "./dist/adapters/index.js"
     }
   },
   "files": [
