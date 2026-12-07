@@ -198,6 +198,13 @@ describe("evidence registry, citation verifier & untrusted boundary", () => {
         registry,
       ).status,
     ).toBe("ok");
+    // Immediately trailing citation after closing punctuation or blockquote newline must be verified cleanly.
+    expect(
+      checkCitations('The speaker promised to "publish every invoice online within thirty days". [E1]', registry).status,
+    ).toBe("ok");
+    expect(
+      checkCitations('> "publish every invoice online within thirty days"\n[E1]', registry).status,
+    ).toBe("ok");
 
     expect(
       verifyQuotedExcerpt(e1.text, "Publish every invoice online, within thirty days!").matches,

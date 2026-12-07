@@ -68,10 +68,14 @@ export function checkCitations(answer: string, registry: EvidenceRegistry): Cita
     if (!needle) continue;
     const start = quote.index ?? 0;
     const end = start + quote[0].length;
-    // Ignore punctuation inside this quote; only inspect its surrounding sentence/clause.
+    // Ignore punctuation inside this quote; allow an immediately trailing citation
+    // right after closing punctuation/whitespace (e.g. `"quote". [E1]` or blockquote + `\n[E1]`)
+    // without crossing into an unrelated following sentence.
     const before = answer.slice(0, start).split(/[.!?;\n]+/).at(-1) ?? "";
-    const after = answer.slice(end).split(/[.!?;\n]+/)[0] ?? "";
-    const adjacent = `${before} ${after}`;
+    const afterSlice = answer.slice(end);
+    const trailingCitation = afterSlice.match(/^\s*[.,;!?)\]]*\s*(\[E\d{1,3}(?:\s*,\s*E\d{1,3})*\])/);
+    const afterClause = afterSlice.split(/[.!?;\n]+/)[0] ?? "";
+    const adjacent = `${before} ${trailingCitation ? `${trailingCitation[1]} ` : ""}${afterClause}`;
     const nearby = [...adjacent.matchAll(CITATION_MARKER)].flatMap((match) =>
       (match[1] ?? "")
         .split(",")
